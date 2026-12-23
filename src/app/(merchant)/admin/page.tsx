@@ -86,6 +86,8 @@ import {
   adminUpdateReclamacionStatusInFS,
   adminSaveGlobalAnnouncementInFS,
   getGlobalAnnouncementFromFS,
+  getWhatsAppBotHealthFromFS,
+  WhatsAppBotHealth,
   cleanupExpiredOtpRequestsInFS,
   getStoreReportsForAdminFromFS,
   updateStoreReportStatusInFS,
@@ -132,6 +134,7 @@ export default function SuperAdminPage() {
     active: false,
     type: 'info'
   });
+  const [botHealth, setBotHealth] = useState<WhatsAppBotHealth | null>(null);
 
   const [isLoading, setIsLoading] = useState(true);
   const [isAuthorized, setIsAuthorized] = useState<boolean | null>(null);
@@ -255,7 +258,7 @@ export default function SuperAdminPage() {
       setIsLoading(false);
 
       // Fase 2: Cargar el resto de pestañas en segundo plano protegidas individualmente contra fallos de permisos
-      const [usersData, paymentsData, reclamacionesData, reportsData, analyticsRes] = await Promise.all([
+      const [usersData, paymentsData, reclamacionesData, reportsData, analyticsRes, healthRes] = await Promise.all([
         getAllUsersForAdminFromFS(storesData).catch((err) => {
           console.warn('Aviso cargando usuarios:', err);
           return [] as AdminUserItem[];
@@ -276,12 +279,14 @@ export default function SuperAdminPage() {
           console.warn('Aviso cargando analíticas globales:', err);
           return null;
         }),
+        getWhatsAppBotHealthFromFS().catch(() => null),
       ]);
 
       setUsers(usersData);
       setPayments(paymentsData);
       setReclamaciones(reclamacionesData);
       setStoreReports(reportsData || []);
+      setBotHealth(healthRes);
       if (analyticsRes) {
         setAnalyticsData(analyticsRes);
       }
@@ -3191,40 +3196,62 @@ export default function SuperAdminPage() {
             </div>
 
             {/* 🤖 Bot de WhatsApp Cloud & Motor de Notificaciones */}
-            <div className="bg-linear-to-r from-[#0d2238] via-[#0e1e33] to-[#071220] border border-emerald-500/30 rounded-2xl p-5 shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-5">
-              <div className="flex items-center gap-3.5">
-                <div className="w-12 h-12 rounded-2xl bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center justify-center shrink-0 shadow-sm">
-                  <MessageCircle size={24} className="animate-pulse" />
-                </div>
-                <div className="flex flex-col">
-                  <div className="flex items-center gap-2">
-                    <h3 className="text-sm font-bold text-white">Bot de WhatsApp en Producción (Cloud Engine)</h3>
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-black bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                      EN LÍNEA
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-300 mt-0.5 leading-relaxed">
-                    Instancia VM <code className="text-emerald-400 bg-emerald-950/60 px-1.5 py-0.5 rounded border border-emerald-800/60 font-mono text-[11px]">mivo-whatsapp-bot</code> escuchando en tiempo real la cola de Firestore <code className="text-emerald-400 bg-emerald-950/60 px-1.5 py-0.5 rounded border border-emerald-800/60 font-mono text-[11px]">whatsapp_notifications</code>.
-                  </p>
-                </div>
-              </div>
+            {(() => {
+              const lastSeenMs = Number(botHealth?.updatedAtMs || 0);
+              const ageMinutes = lastSeenMs ? Math.round((Date.now() - lastSeenMs) / (60 * 1000)) : null;
+              const isStale = ageMinutes === null || ageMinutes > 20;
+              const isOnline = Boolean(botHealth?.isConnected) && !isStale;
+              const badgeLabel = !botHealth
+                ? 'SIN HEARTBEAT'
+                : isOnline
+                  ? 'EN LÍNEA'
+                  : isStale
+                    ? `SIN SEÑAL (${ageMinutes}m)`
+                    : 'DESCONECTADO';
+              const badgeClasses = isOnline
+                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                : 'bg-red-500/20 text-red-300 border-red-500/40';
+              const dotClasses = isOnline ? 'bg-emerald-400 animate-ping' : 'bg-red-400';
 
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 w-full md:w-auto shrink-0 text-xs">
-                <div className="bg-[#071220]/80 border border-slate-700/80 rounded-xl p-2.5 px-3">
-                  <span className="text-[10px] text-slate-400 block font-semibold">Motor Backend</span>
-                  <span className="font-bold text-white">Admin SDK IAM</span>
+              return (
+                <div className="bg-linear-to-r from-[#0d2238] via-[#0e1e33] to-[#071220] border border-emerald-500/30 rounded-2xl p-5 shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-5">
+                  <div className="flex items-center gap-3.5">
+                    <div className={`w-12 h-12 rounded-2xl border flex items-center justify-center shrink-0 shadow-sm ${isOnline ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30' : 'bg-red-500/20 text-red-400 border-red-500/30'}`}>
+                      <MessageCircle size={24} className={isOnline ? 'animate-pulse' : ''} />
+                    </div>
+                    <div className="flex flex-col">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h3 className="text-sm font-bold text-white">Bot de WhatsApp en Producción (Cloud Engine)</h3>
+                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-black border ${badgeClasses}`}>
+                          <span className={`w-1.5 h-1.5 rounded-full ${dotClasses}`} />
+                          {badgeLabel}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-300 mt-0.5 leading-relaxed">
+                        Instancia VM <code className="text-emerald-400 bg-emerald-950/60 px-1.5 py-0.5 rounded border border-emerald-800/60 font-mono text-[11px]">apana-whatsapp-bot</code> escuchando en tiempo real la cola <code className="text-emerald-400 bg-emerald-950/60 px-1.5 py-0.5 rounded border border-emerald-800/60 font-mono text-[11px]">whatsapp_notifications</code>.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 w-full md:w-auto shrink-0 text-xs">
+                    <div className="bg-[#071220]/80 border border-slate-700/80 rounded-xl p-2.5 px-3">
+                      <span className="text-[10px] text-slate-400 block font-semibold">Baileys</span>
+                      <span className="font-bold text-white font-mono">{botHealth?.baileysVersion || '—'}</span>
+                    </div>
+                    <div className="bg-[#071220]/80 border border-slate-700/80 rounded-xl p-2.5 px-3">
+                      <span className="text-[10px] text-slate-400 block font-semibold">Último latido</span>
+                      <span className={`font-bold font-mono ${isOnline ? 'text-emerald-400' : 'text-red-300'}`}>
+                        {ageMinutes === null ? 'Sin datos' : ageMinutes < 1 ? 'Ahora mismo' : `Hace ${ageMinutes} min`}
+                      </span>
+                    </div>
+                    <div className="col-span-2 sm:col-span-1 bg-[#071220]/80 border border-slate-700/80 rounded-xl p-2.5 px-3">
+                      <span className="text-[10px] text-slate-400 block font-semibold">Respaldo Día 23</span>
+                      <span className="font-bold text-amber-300">WA → Resend</span>
+                    </div>
+                  </div>
                 </div>
-                <div className="bg-[#071220]/80 border border-slate-700/80 rounded-xl p-2.5 px-3">
-                  <span className="text-[10px] text-slate-400 block font-semibold">Latencia Despacho</span>
-                  <span className="font-bold text-emerald-400 font-mono">~3.05 segs ⚡</span>
-                </div>
-                <div className="col-span-2 sm:col-span-1 bg-[#071220]/80 border border-slate-700/80 rounded-xl p-2.5 px-3">
-                  <span className="text-[10px] text-slate-400 block font-semibold">Notificaciones</span>
-                  <span className="font-bold text-amber-300">Día 23, 27 y 30</span>
-                </div>
-              </div>
-            </div>
+              );
+            })()}
 
             {/* Grid de 4 Medidores de Cuotas */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">

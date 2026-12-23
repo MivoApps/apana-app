@@ -3,7 +3,12 @@ import { getAdminFirestore } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import { sendWhatsAppNotification, buildTrialDay23ReminderText } from '@/lib/whatsapp-notifications';
 import { isConfiguredCulqiKey } from '@/lib/firebase/verify-auth';
-import { sendPaymentConfirmationEmails } from '@/lib/email/payment-email';
+import {
+  sendPaymentConfirmationEmails,
+  sendTrialDay23ReminderFallbackEmail,
+  sendAdminAnomalyAlertEmail,
+  type AdminAnomalyItem,
+} from '@/lib/email/payment-email';
 
 // Wrappers para canalizar todas las operaciones de Firestore a través de Firebase Admin SDK
 const getDb = () => getAdminFirestore();
@@ -106,8 +111,131 @@ async function handleProcessRenewals(request: Request) {
   const isRealCulqiKey = isConfiguredCulqiKey(culqiSecretKey);
 
   const results: RenewalProcessResult[] = [];
+  const anomalies: AdminAnomalyItem[] = [];
 
   try {
+    // 2.5 Verificar salud del bot de WhatsApp (heartbeat cada 5 min en system_settings/whatsapp_bot_health)
+    try {
+      const healthSnap = await getDoc(doc(db, 'system_settings', 'whatsapp_bot_health'));
+      if (healthSnap.exists()) {
+        const health = healthSnap.data() || {};
+        const lastSeenMs = Number(health.updatedAtMs || 0);
+        const ageMinutes = lastSeenMs ? Math.round((now - lastSeenMs) / (60 * 1000)) : 999;
+        if (!health.isConnected) {
+          anomalies.push({
+            category: 'whatsapp_bot_health',
+            detail: `Bot de WhatsApp desconectado (último latido hace ${ageMinutes} min, Baileys ${health.baileysVersion || 'desconocida'}).`,
+          });
+        } else if (ageMinutes > 20) {
+          anomalies.push({
+            category: 'whatsapp_bot_health',
+            detail: `Bot de WhatsApp sin señal desde hace ${ageMinutes} min (posible VM caída o proceso detenido).`,
+          });
+        }
+      }
+    } catch (healthErr) {
+      console.warn('[process-renewals] Aviso verificando whatsapp_bot_health:', healthErr);
+    }
+
+    // 2.6 Respaldo por correo (Resend) ÚNICAMENTE para recordatorios Día 23 que FALLARON por WhatsApp
+    try {
+      const failedSnap = await getDb()
+        .collection('whatsapp_notifications')
+        .where('status', '==', 'failed')
+        .get();
+
+      for (const notifDoc of failedSnap.docs) {
+        const notif = notifDoc.data() || {};
+        if (notif.type !== 'TRIAL_DAY_23_REMINDER' || notif.emailFallbackSent) continue;
+
+        const targetStoreId = String(notif.storeId || '');
+        if (!targetStoreId) continue;
+
+        const sSnap = await getDoc(doc(db, 'stores', targetStoreId));
+        if (!sSnap.exists()) continue;
+        const sData = sSnap.data() || {};
+
+        // Respetar estrictamente los casos donde ya llegó por WhatsApp o ya se envió el respaldo por correo
+        if (sData.trialReminderEmailSent || sData.cancelAtPeriodEnd || sData.subscriptionStatus !== 'trial') {
+          await updateDoc(notifDoc.ref, {
+            emailFallbackSent: true,
+            emailFallbackSkippedReason: 'already_notified_or_not_trial',
+          });
+          continue;
+        }
+
+        const alreadySentWa = await getDb()
+          .collection('whatsapp_notifications')
+          .where('storeId', '==', targetStoreId)
+          .where('type', '==', 'TRIAL_DAY_23_REMINDER')
+          .where('status', '==', 'sent')
+          .limit(1)
+          .get();
+
+        if (!alreadySentWa.empty) {
+          await updateDoc(notifDoc.ref, {
+            emailFallbackSent: true,
+            emailFallbackSkippedReason: 'whatsapp_already_sent',
+          });
+          continue;
+        }
+
+        const merchantEmail = sData.ownerEmail || sData.billingEmail || '';
+        const targetPlan = sData.plan === 'negocio' ? 'negocio' : 'emprendedor';
+        const planName = targetPlan === 'negocio' ? 'Plan Negocio Pro' : 'Plan Emprendedor';
+        const billingCycle = sData.billingCycle === 'anual' ? 'anual' : 'mensual';
+        const renewalAmount =
+          sData.renewalAmount ||
+          notif.metadata?.renewalAmount ||
+          (billingCycle === 'anual'
+            ? targetPlan === 'negocio'
+              ? 219.9
+              : 139.9
+            : targetPlan === 'negocio'
+              ? 39.9
+              : 19.9);
+        const renewalDateFormatted = new Date(sData.trialEndDate || notif.metadata?.trialEndDate || now).toLocaleDateString(
+          'es-PE',
+          { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'America/Lima' }
+        );
+
+        const emailOk = await sendTrialDay23ReminderFallbackEmail({
+          storeId: targetStoreId,
+          storeName: sData.name || notif.storeName || 'Tienda',
+          merchantEmail,
+          planName,
+          renewalDateFormatted,
+          renewalAmount,
+          cardLastFour: sData.cardLastFour || '••••',
+          reason: notif.error,
+        });
+
+        if (emailOk) {
+          await updateDoc(notifDoc.ref, {
+            emailFallbackSent: true,
+            emailFallbackSentAt: serverTimestamp(),
+          });
+          await updateDoc(doc(db, 'stores', targetStoreId), {
+            trialReminderEmailSent: true,
+            trialReminderEmailSentAt: serverTimestamp(),
+          });
+          anomalies.push({
+            category: 'fallback_email',
+            storeName: sData.name || notif.storeName,
+            detail: `WhatsApp falló (${notif.error || 'error desconocido'}) hacia ${notif.phone}. Se envió respaldo por correo a ${merchantEmail}.`,
+          });
+        } else {
+          anomalies.push({
+            category: 'whatsapp_failed',
+            storeName: sData.name || notif.storeName,
+            detail: `Falló WhatsApp (${notif.error || 'error desconocido'}) hacia ${notif.phone} y NO se pudo enviar respaldo por correo (${merchantEmail || 'sin correo'}).`,
+          });
+        }
+      }
+    } catch (fallbackErr) {
+      console.warn('[process-renewals] Aviso procesando respaldo por correo:', fallbackErr);
+    }
+
     // 3. Consultar todas las tiendas en Firestore
     const storesSnapshot = await getDocs(collection(db, 'stores'));
     const candidateStores: any[] = [];
@@ -169,6 +297,39 @@ async function handleProcessRenewals(request: Request) {
               trialReminderLastAttemptAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             });
+
+            const renewalDateFormatted = new Date(store.trialEndDate).toLocaleDateString('es-PE', {
+              day: 'numeric',
+              month: 'long',
+              year: 'numeric',
+              timeZone: 'America/Lima',
+            });
+
+            // Sin WhatsApp válido: enviar respaldo directo por correo si aún no se envió
+            if (!store.trialReminderEmailSent) {
+              const merchantEmail = store.ownerEmail || store.billingEmail || '';
+              const emailSent = await sendTrialDay23ReminderFallbackEmail({
+                storeId: store.id,
+                storeName: store.name || 'Tienda',
+                merchantEmail,
+                planName,
+                renewalDateFormatted,
+                renewalAmount,
+                cardLastFour,
+                reason: 'WhatsApp no configurado',
+              });
+              if (emailSent) {
+                await updateDoc(storeRef, {
+                  trialReminderEmailSent: true,
+                  trialReminderEmailSentAt: serverTimestamp(),
+                });
+                anomalies.push({
+                  category: 'fallback_email',
+                  storeName: store.name || 'Tienda',
+                  detail: `Tienda sin WhatsApp válido. Se envió recordatorio Día 23 por correo a ${merchantEmail}.`,
+                });
+              }
+            }
 
             results.push({
               storeId: store.id,
@@ -244,6 +405,11 @@ async function handleProcessRenewals(request: Request) {
                 newPlan: targetPlan,
                 subscriptionStatus: 'trial',
                 error: sendResult.error || 'Error enviando notificación de WhatsApp.',
+              });
+              anomalies.push({
+                category: 'whatsapp_failed',
+                storeName: store.name || 'Tienda',
+                detail: `No se pudo encolar recordatorio Día 23 por WhatsApp: ${sendResult.error || 'error desconocido'}.`,
               });
             }
           }
@@ -513,6 +679,11 @@ async function handleProcessRenewals(request: Request) {
             subscriptionStatus: 'expired',
             error: `Cobro fallido reiterado (${failedCount}): ${chargeErrorMsg}`,
           });
+          anomalies.push({
+            category: 'payment_failed',
+            storeName: store.name || 'Tienda',
+            detail: `Suscripción degradada a Gratis tras ${failedCount} cobros fallidos: ${chargeErrorMsg}`,
+          });
         } else {
           await updateDoc(storeRef, {
             subscriptionStatus: 'past_due',
@@ -530,6 +701,11 @@ async function handleProcessRenewals(request: Request) {
             subscriptionStatus: 'past_due',
             error: chargeErrorMsg,
           });
+          anomalies.push({
+            category: 'payment_failed',
+            storeName: store.name || 'Tienda',
+            detail: `Cobro rechazado (intento ${failedCount}/3, en periodo de gracia): ${chargeErrorMsg}`,
+          });
           }
         }
       } catch (storeLoopErr: any) {
@@ -543,7 +719,19 @@ async function handleProcessRenewals(request: Request) {
           subscriptionStatus: store.subscriptionStatus || 'trial',
           error: `Fallo en tienda: ${storeLoopErr.message}`,
         });
+        anomalies.push({
+          category: 'store_error',
+          storeName: store.name || 'Tienda',
+          detail: `Error interno procesando renovación: ${storeLoopErr.message}`,
+        });
       }
+    }
+
+    // Enviar un único correo consolidado a angelo@mivo.pe si hubo alguna anomalía
+    if (anomalies.length > 0) {
+      await sendAdminAnomalyAlertEmail(anomalies).catch((alertErr) =>
+        console.warn('[process-renewals] Aviso enviando alerta admin:', alertErr)
+      );
     }
 
     return NextResponse.json({
@@ -551,6 +739,7 @@ async function handleProcessRenewals(request: Request) {
       processedAt: new Date(now).toISOString(),
       candidatesFound: candidateStores.length,
       actionsTaken: results.length,
+      anomaliesReported: anomalies.length,
       results,
     });
   } catch (error: any) {

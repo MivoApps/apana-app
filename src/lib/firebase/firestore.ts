@@ -1673,6 +1673,26 @@ export const adminSaveGlobalAnnouncementInFS = async (announcement: GlobalAnnoun
   }
 };
 
+export interface WhatsAppBotHealth {
+  isConnected: boolean;
+  baileysVersion?: string;
+  updatedAtMs?: number;
+}
+
+export const getWhatsAppBotHealthFromFS = async (): Promise<WhatsAppBotHealth | null> => {
+  try {
+    const docRef = doc(db, 'system_settings', 'whatsapp_bot_health');
+    const docSnap = await getDoc(docRef);
+    if (docSnap.exists()) {
+      return docSnap.data() as WhatsAppBotHealth;
+    }
+    return null;
+  } catch (error) {
+    console.warn('Aviso obteniendo salud del bot de WhatsApp:', error);
+    return null;
+  }
+};
+
 export const getGlobalAnnouncementFromFS = async (): Promise<GlobalAnnouncement | null> => {
   try {
     const docRef = doc(db, 'system_settings', 'global_announcement');

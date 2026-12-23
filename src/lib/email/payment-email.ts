@@ -213,3 +213,168 @@ export async function sendPaymentConfirmationEmails(data: PaymentEmailPayload): 
 
   await Promise.allSettled(tasks);
 }
+
+export interface TrialReminderEmailPayload {
+  storeId: string;
+  storeName: string;
+  merchantEmail: string;
+  planName: string;
+  renewalDateFormatted: string;
+  renewalAmount: number;
+  cardLastFour: string;
+  reason?: string;
+}
+
+/**
+ * Envía el recordatorio de Día 23 por correo ÚNICAMENTE como respaldo cuando WhatsApp falló
+ * o el comercio no tiene un número de WhatsApp válido configurado.
+ */
+export async function sendTrialDay23ReminderFallbackEmail(
+  data: TrialReminderEmailPayload
+): Promise<boolean> {
+  const resend = getResendClient();
+  if (!resend || !data.merchantEmail || !data.merchantEmail.includes('@')) {
+    return false;
+  }
+
+  const html = `<!DOCTYPE html>
+<html lang="es">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Tu prueba gratis termina en pocos días - APANA</title></head>
+<body style="margin:0;padding:0;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0f172a;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f1f5f9;padding:24px 12px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" style="max-width:560px;background:#fff;border-radius:16px;overflow:hidden;border:1px solid #e2e8f0;border-top:6px solid #059669;">
+          <tr>
+            <td style="padding:28px;">
+              <div style="font-size:11px;font-weight:800;letter-spacing:1.2px;text-transform:uppercase;color:#059669;margin-bottom:6px;">
+                APANA • AVISO DE RENOVACIÓN
+              </div>
+              <h1 style="margin:0 0 10px 0;font-size:21px;font-weight:800;color:#0f172a;">
+                ¡Hola ${data.storeName}!
+              </h1>
+              <p style="margin:0 0 18px 0;font-size:14px;color:#475569;line-height:1.55;">
+                Te avisamos que tu prueba gratuita del <strong>${data.planName}</strong> está próxima a culminar. Como prometimos, cero cobros sorpresa:
+              </p>
+              <table role="presentation" width="100%" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin-bottom:18px;font-size:13px;">
+                <tr>
+                  <td style="padding:5px 0;color:#64748b;">Fecha de renovación</td>
+                  <td align="right" style="padding:5px 0;font-weight:700;color:#0f172a;">${data.renewalDateFormatted}</td>
+                </tr>
+                <tr>
+                  <td style="padding:5px 0;color:#64748b;">Monto a cobrar</td>
+                  <td align="right" style="padding:5px 0;font-weight:800;color:#059669;">${formatPen(data.renewalAmount)}</td>
+                </tr>
+                <tr>
+                  <td style="padding:5px 0;color:#64748b;">Tarjeta registrada</td>
+                  <td align="right" style="padding:5px 0;font-family:monospace;color:#334155;">•••• ${data.cardLastFour || '••••'}</td>
+                </tr>
+              </table>
+              <p style="margin:0 0 18px 0;font-size:13px;color:#475569;line-height:1.55;">
+                Si deseas continuar disfrutando los beneficios de tu plan, no tienes que hacer nada. Si prefieres cancelar sin costo, puedes hacerlo en 1 clic antes de la fecha de renovación:
+              </p>
+              <div style="text-align:center;margin-bottom:18px;">
+                <a href="https://beapana.com/plans" style="display:inline-block;padding:12px 24px;background:#059669;color:#fff;font-weight:700;font-size:13px;border-radius:10px;text-decoration:none;">
+                  Administrar mi suscripción
+                </a>
+              </div>
+              <div style="font-size:11px;color:#94a3b8;text-align:center;border-top:1px solid #f1f5f9;padding-top:14px;">
+                APANA • Plataforma operada por Mivo E.I.R.L.
+              </div>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+  try {
+    await resend.emails.send({
+      from: BILLING_FROM,
+      to: data.merchantEmail,
+      subject: `Tu prueba gratis de ${data.planName} termina el ${data.renewalDateFormatted}`,
+      html,
+    });
+    return true;
+  } catch (err) {
+    console.warn('[payment-email] Error enviando respaldo Día 23 por correo:', err);
+    return false;
+  }
+}
+
+export interface AdminAnomalyItem {
+  category: 'whatsapp_failed' | 'whatsapp_bot_health' | 'payment_failed' | 'store_error' | 'fallback_email';
+  storeName?: string;
+  detail: string;
+}
+
+/**
+ * Envía un correo consolidado de anomalías al administrador (angelo@mivo.pe)
+ * cuando el cron detecta fallos en el bot de WhatsApp, cobros rechazados o errores internos.
+ */
+export async function sendAdminAnomalyAlertEmail(items: AdminAnomalyItem[]): Promise<boolean> {
+  const resend = getResendClient();
+  if (!resend || !ADMIN_BILLING_EMAIL || items.length === 0) {
+    return false;
+  }
+
+  const labelMap: Record<AdminAnomalyItem['category'], string> = {
+    whatsapp_failed: 'WhatsApp Fallido',
+    whatsapp_bot_health: 'Salud Bot WhatsApp',
+    payment_failed: 'Cobro Fallido',
+    store_error: 'Error Interno',
+    fallback_email: 'Respaldo Email Enviado',
+  };
+
+  const rowsHtml = items
+    .map(
+      (item) => `
+      <tr>
+        <td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;font-size:12px;font-weight:700;color:#b45309;white-space:nowrap;">${labelMap[item.category]}</td>
+        <td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;font-size:12px;font-weight:700;color:#0f172a;">${item.storeName || 'Sistema'}</td>
+        <td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;font-size:12px;color:#475569;">${item.detail}</td>
+      </tr>`
+    )
+    .join('');
+
+  const html = `<!DOCTYPE html>
+<html lang="es">
+<head><meta charset="UTF-8"><title>Alertas APANA</title></head>
+<body style="margin:0;padding:20px;background:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#0f172a;">
+  <div style="max-width:640px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-top:5px solid #dc2626;border-radius:12px;padding:24px;">
+    <div style="font-size:11px;font-weight:800;color:#dc2626;text-transform:uppercase;letter-spacing:1px;">
+      ALERTA DEL SISTEMA • ${items.length} ANOMALÍA(S)
+    </div>
+    <h2 style="margin:6px 0 12px 0;font-size:18px;">Resumen de incidencias detectadas por el Cron</h2>
+    <table width="100%" cellspacing="0" cellpadding="0" style="border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;border-collapse:collapse;">
+      <thead>
+        <tr style="background:#f8fafc;">
+          <th align="left" style="padding:8px 10px;font-size:10px;text-transform:uppercase;color:#64748b;border-bottom:1px solid #e2e8f0;">Tipo</th>
+          <th align="left" style="padding:8px 10px;font-size:10px;text-transform:uppercase;color:#64748b;border-bottom:1px solid #e2e8f0;">Tienda</th>
+          <th align="left" style="padding:8px 10px;font-size:10px;text-transform:uppercase;color:#64748b;border-bottom:1px solid #e2e8f0;">Detalle</th>
+        </tr>
+      </thead>
+      <tbody>${rowsHtml}</tbody>
+    </table>
+    <p style="margin:16px 0 0 0;font-size:12px;color:#64748b;">
+      <a href="https://beapana.com/admin" style="color:#059669;font-weight:700;">Revisar en Panel Admin →</a>
+    </p>
+  </div>
+</body>
+</html>`;
+
+  try {
+    await resend.emails.send({
+      from: BILLING_FROM,
+      to: ADMIN_BILLING_EMAIL,
+      subject: `[APANA Alerta] ${items.length} incidencia(s) detectada(s) en renovaciones / bot`,
+      html,
+    });
+    return true;
+  } catch (err) {
+    console.warn('[payment-email] Error enviando alerta de anomalías al admin:', err);
+    return false;
+  }
+}
