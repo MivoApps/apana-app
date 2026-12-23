@@ -239,6 +239,7 @@ export async function POST(request: Request) {
     const storeUpdatePayload: Record<string, any> = {
       plan: targetPlan,
       subscriptionStatus: 'active',
+      trialEndDate: null,
       billingCycle: targetCycle,
       renewalAmount: finalAmount / 100,
       cancelAtPeriodEnd: false,

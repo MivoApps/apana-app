@@ -126,8 +126,12 @@ async function handleProcessRenewals(request: Request) {
     for (const store of candidateStores) {
       try {
         const storeRef = doc(db, 'stores', store.id);
-      const isTrial = store.subscriptionStatus === 'trial' || (Boolean(store.hasUsedTrial) && store.trialEndDate && now <= store.trialEndDate);
-      const effectiveCutoff = store.trialEndDate || store.nextBillingDate || 0;
+      const isTrial = store.subscriptionStatus === 'trial';
+      // Para tiendas en prueba usamos trialEndDate; para tiendas activas SIEMPRE nextBillingDate
+      // (evita re-cobros diarios si quedó un trialEndDate antiguo en Firestore).
+      const effectiveCutoff = isTrial
+        ? (store.trialEndDate || store.nextBillingDate || 0)
+        : (store.nextBillingDate || 0);
 
       // RECORDATORIO WHATSAPP DÍA 23:
       // Se evalúa para comercios en prueba gratuita activa que NO hayan cancelado,
@@ -246,8 +250,8 @@ async function handleProcessRenewals(request: Request) {
         }
       }
 
-      // Si la fecha de corte aún está en el futuro, no corresponde procesarla aún para cobro/expiración
-      if (effectiveCutoff > now) {
+      // Si no tiene fecha de corte válida o aún está en el futuro, no corresponde cobrar/expirar
+      if (!effectiveCutoff || effectiveCutoff > now) {
         continue;
       }
 
@@ -281,6 +285,25 @@ async function handleProcessRenewals(request: Request) {
           previousPlan: store.plan || 'emprendedor',
           newPlan: 'gratis',
           subscriptionStatus: 'free',
+        });
+        continue;
+      }
+
+      // CANDADO DE IDEMPOTENCIA (Defensa en profundidad):
+      // Nunca permitir más de un cobro automático en menos de 25 días para la misma tienda.
+      const MIN_REBILL_INTERVAL_MS = 25 * 24 * 60 * 60 * 1000;
+      const lastPaidAtMs = Number(store.lastPaymentDate || 0);
+      if (lastPaidAtMs > 0 && now - lastPaidAtMs < MIN_REBILL_INTERVAL_MS) {
+        console.warn(
+          `[process-renewals] Cobro omitido por candado de idempotencia en tienda ${store.id}: último pago hace ${Math.round((now - lastPaidAtMs) / (1000 * 60 * 60))}h.`
+        );
+        results.push({
+          storeId: store.id,
+          storeName: store.name || 'Tienda',
+          action: 'skipped_not_due',
+          previousPlan: store.plan || 'gratis',
+          newPlan: store.plan || 'gratis',
+          subscriptionStatus: store.subscriptionStatus || 'active',
         });
         continue;
       }
@@ -377,6 +400,7 @@ async function handleProcessRenewals(request: Request) {
         await updateDoc(storeRef, {
           plan: targetPlan,
           subscriptionStatus: 'active', // Pasa a cliente de pago activo
+          trialEndDate: null, // Limpiar trialEndDate para que futuras renovaciones usen exclusivamente nextBillingDate
           nextBillingDate: newNextBillingDate,
           lastPaymentDate: now,
           lastPaymentAmount: renewalAmount,

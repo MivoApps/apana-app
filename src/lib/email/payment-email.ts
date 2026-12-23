@@ -6,7 +6,15 @@ const getResendClient = () => {
   return new Resend(apiKey);
 };
 
-const BILLING_FROM = process.env.EMAIL_BILLING_FROM || process.env.EMAIL_FROM || 'APANA Pagos <pagos@beapana.com>';
+const resolveBillingFrom = (): string => {
+  if (process.env.EMAIL_BILLING_FROM) return process.env.EMAIL_BILLING_FROM;
+  const baseFrom = process.env.EMAIL_FROM || '';
+  const emailMatch = baseFrom.match(/<([^>]+)>/);
+  const address = emailMatch ? emailMatch[1] : (baseFrom.includes('@') ? baseFrom.trim() : 'pagos@beapana.com');
+  return `APANA Pagos <${address}>`;
+};
+
+const BILLING_FROM = resolveBillingFrom();
 const ADMIN_BILLING_EMAIL = process.env.ADMIN_BILLING_EMAIL || 'angelo@mivo.pe';
 
 export interface PaymentEmailPayload {
@@ -43,7 +51,7 @@ function buildMerchantReceiptHtml(data: PaymentEmailPayload): string {
   const baseImponible = data.amountTotal / 1.18;
   const igv = data.amountTotal - baseImponible;
   const docLabel = data.billingDocType === 'RUC' ? 'Factura Electrónica' : 'Boleta de Venta Electrónica';
-  const cycleLabel = data.billingCycle === 'anual' ? 'Anual (12 meses)' : 'Mensual (30 días)';
+  const cycleLabel = data.billingCycle === 'anual' ? 'Anual - 12 meses' : 'Mensual - 30 días';
 
   return `<!DOCTYPE html>
 <html lang="es">
